@@ -5,16 +5,24 @@
 set -e
 cd "$(dirname "$0")"
 
-VERSION="1.1.0"
-BUILD_NUMBER="4"
+VERSION="1.2.0"
+BUILD_NUMBER="5"
 
-swift build -c release --arch arm64 --arch x86_64
+BUILD_FLAGS=(-c release --arch arm64 --arch x86_64)
+swift build "${BUILD_FLAGS[@]}"
+# Le dossier de sortie change selon la version de Xcode : on le demande à SwiftPM.
+BIN_DIR="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
 
 APP="build/HiddenBar.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp .build/apple/Products/Release/HiddenBar "$APP/Contents/MacOS/HiddenBar"
+cp "$BIN_DIR/HiddenBar" "$APP/Contents/MacOS/HiddenBar"
+# SwiftPM peut inscrire « SDK 13.0 » dans le binaire : macOS lancerait alors l'app en
+# mode compatibilité (ancienne apparence). On inscrit le SDK réellement utilisé.
+BIN="$APP/Contents/MacOS/HiddenBar"
+vtool -set-build-version macos 13.0 "$(xcrun --sdk macosx --show-sdk-version)" -replace -output "$BIN" "$BIN" 2>/dev/null
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp -R Resources/*.lproj "$APP/Contents/Resources/"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -30,6 +38,15 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>LSUIElement</key><true/>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleLocalizations</key><array><string>en</string><string>fr</string></array>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>com.noah.hiddenbar</string>
+            <key>CFBundleURLSchemes</key><array><string>hiddenbar</string></array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST

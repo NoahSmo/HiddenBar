@@ -5,6 +5,9 @@ let package = Package(
     name: "HiddenBar",
     platforms: [.macOS(.v13)],
     targets: [
-        .executableTarget(name: "HiddenBar", path: "Sources/HiddenBar")
+        // Logique pure, sans interface : testable avec `swift test`.
+        .target(name: "HiddenBarCore", path: "Sources/HiddenBarCore"),
+        .executableTarget(name: "HiddenBar", dependencies: ["HiddenBarCore"], path: "Sources/HiddenBar"),
+        .testTarget(name: "HiddenBarCoreTests", dependencies: ["HiddenBarCore"], path: "Tests/HiddenBarCoreTests"),
     ]
 )
