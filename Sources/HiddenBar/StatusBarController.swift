@@ -1,174 +1,256 @@
 import AppKit
-import ServiceManagement
+import Combine
+import HiddenBarCore
 
 /// Deux items dans la barre des menus :
 ///  - `toggleItem`    : le chevron cliquable (le plus à droite)
 ///  - `separatorItem` : la barre « | ». Tout ce qui est à sa GAUCHE est caché.
 ///
-/// Replié, le séparateur est élargi jusqu'à déborder : tout ce qui est à sa
-/// gauche est poussé hors de la barre. Déplié, il revient à 8 pt.
-final class StatusBarController {
+/// Replié, le séparateur est élargi : tout ce qui est à sa gauche ne tient plus
+/// dans la barre et disparaît. Déplié, il revient à sa largeur normale.
+@MainActor
+final class StatusBarController: NSObject {
     private let toggleItem: NSStatusItem
     private let separatorItem: NSStatusItem
-    private let separatorVisibleLength: CGFloat = 8
-    /// Padding ajouté par MenuBarAgent autour de chaque item (mesuré : ~16 pt).
-    private let agentItemPadding: CGFloat = 16
 
-    private var autoCollapseTimer: Timer?
+    private let settings = Settings()
     private let updateChecker = UpdateChecker()
+    private lazy var settingsWindow = SettingsWindow(settings: settings)
+    private lazy var hotKey = HotKey { [weak self] in self?.toggle() }
 
-    private(set) var isCollapsed = false {
-        didSet { updateAppearance() }
-    }
+    private var autoHideTimer: Timer?
+    private var subscriptions: Set<AnyCancellable> = []
+    private var isCollapsed = false
 
-    init() {
+    /// Mise en page en cours ; annulée par le clic suivant.
+    private var layoutTask: Task<Void, Never>?
+    private var expandedSince = Date()
+    /// Écran pour lequel le séparateur a été dimensionné.
+    private var layoutScreenFrame: CGRect?
+    /// Temps que met la barre des menus à replacer les items.
+    private static let settleTime: TimeInterval = 0.8
+
+    override init() {
         // Créé en premier → placé le plus à droite.
+        // Ne pas changer les autosaveName : l'utilisateur perdrait ses réglages.
         toggleItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         toggleItem.autosaveName = "hiddenbar_toggle"
-        // `isVisible` est persisté avec l'autosaveName : sans ça, quitter l'app
-        // repliée relancerait sans chevron.
-        toggleItem.isVisible = true
-
-        separatorItem = NSStatusBar.system.statusItem(withLength: separatorVisibleLength)
+        separatorItem = NSStatusBar.system.statusItem(withLength: CollapseLayout.expandedLength)
         separatorItem.autosaveName = "hiddenbar_separator_v3"
+        super.init()
 
-        if let button = toggleItem.button {
-            button.target = self
-            button.action = #selector(toggleClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        }
+        // `isVisible` est persisté : on garantit que le chevron est toujours là.
+        toggleItem.isVisible = true
+        separatorItem.isVisible = true
+
+        toggleItem.button?.target = self
+        toggleItem.button?.action = #selector(toggleClicked)
+        toggleItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
         separatorItem.button?.imageScaling = .scaleProportionallyDown
-
         updateAppearance()
-        // Cache au démarrage (légèrement différé : les positions doivent être connues).
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            self?.collapse()
-        }
-        updateChecker.checkIfDue()
 
-        NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            guard let self, self.isCollapsed else { return }
-            self.applyCollapsedLayout()
-        }
+        observeScreens()
+        observeSettings()
+        if settings.hideAtLaunch { collapseWhenReady() }
+        updateChecker.startAutomaticChecks()
     }
 
-    // MARK: - Actions
+    // MARK: - Cacher / afficher
 
-    @objc private func toggleClicked(_ sender: NSStatusBarButton) {
-        let event = NSApp.currentEvent
-        let isRightClick = event?.type == .rightMouseUp
-            || event?.modifierFlags.contains(.control) == true
-
-        if isRightClick {
-            showMenu()
-        } else {
-            isCollapsed ? expand() : collapse()
-        }
+    func toggle() {
+        isCollapsed ? expand() : collapse()
     }
 
     func collapse() {
-        guard canCollapse() else { return }
-        autoCollapseTimer?.invalidate()
-        applyCollapsedLayout()
+        guard separatorIsLeftOfToggle else { return explainWrongOrder() }
+        autoHideTimer?.invalidate()
         isCollapsed = true
-    }
-
-    /// Sans MenuBarAgent (macOS < 27) : séparateur énorme. Avec : MenuBarAgent ignore
-    /// un item plus large que la moitié de l'écran, on prend donc juste en dessous.
-    private func applyCollapsedLayout() {
-        guard hasMenuBarAgent else {
-            separatorItem.length = 10_000
-            return
-        }
-        let screen = separatorItem.button?.window?.screen ?? NSScreen.main
-        let width = screen?.frame.width ?? 1440
-        separatorItem.length = width / 2 - agentItemPadding - 8
-    }
-
-    private var hasMenuBarAgent: Bool {
-        NSRunningApplication
-            .runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent").isEmpty == false
+        updateAppearance()
+        startCollapsedLayout()
     }
 
     func expand() {
-        separatorItem.length = separatorVisibleLength
+        layoutTask?.cancel()
         isCollapsed = false
-        scheduleAutoCollapse()
+        resetSeparator()
+        updateAppearance()
+        scheduleAutoHide()
     }
 
-    /// Sécurité : si l'utilisateur a placé le séparateur À DROITE du chevron,
-    /// l'élargir cacherait le chevron lui-même → plus moyen de réafficher.
-    private func canCollapse() -> Bool {
+    /// Au démarrage, la barre met un moment à placer nos items (surtout à l'ouverture
+    /// de session) : on attend que les positions soient connues.
+    private func collapseWhenReady(attemptsLeft: Int = 20) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, !self.isCollapsed else { return }
+            if self.separatorIsLeftOfToggle {
+                self.collapse()
+            } else if attemptsLeft > 0 {
+                self.collapseWhenReady(attemptsLeft: attemptsLeft - 1)
+            }
+        }
+    }
+
+    private func resetSeparator() {
+        guard separatorItem.length != CollapseLayout.expandedLength else { return }
+        separatorItem.length = CollapseLayout.expandedLength
+        expandedSince = Date()
+    }
+
+    private func startCollapsedLayout() {
+        layoutTask?.cancel()
+        guard #available(macOS 27, *) else {
+            separatorItem.length = CollapseLayout.legacyCollapsedLength
+            return
+        }
+        layoutTask = Task { [weak self] in
+            // Annulée : un clic plus récent a pris le relais.
+            try? await self?.layOutCollapsed()
+        }
+    }
+
+    /// Essaie les largeurs proposées jusqu'à ce que la barre des menus bouge vraiment.
+    private func layOutCollapsed() async throws {
+        // Les positions doivent être celles de la barre dépliée et stabilisée.
+        resetSeparator()
+        try await sleep(Self.settleTime - Date().timeIntervalSince(expandedSince))
+
+        guard let screen = NSScreen.main, let window = separatorItem.button?.window else { return }
+        layoutScreenFrame = screen.frame
+        let start = window.frame
+        let lengths = CollapseLayout.collapsedLengths(
+            screenWidth: screen.frame.width,
+            separatorMaxX: start.maxX,
+            notchMaxX: screen.auxiliaryTopRightArea?.minX
+        )
+        for length in lengths {
+            separatorItem.length = length
+            let deadline = Date().addingTimeInterval(Self.settleTime)
+            while Date() < deadline {
+                try await sleep(0.05)
+                if window.frame.minX < start.minX - 1 { return }
+            }
+            // Refusée : on repart d'un état propre avant d'essayer plus étroit.
+            resetSeparator()
+            try await sleep(0.2)
+        }
+        // Rien n'a bougé : le séparateur est déjà hors de la barre, donc les icônes à sa
+        // gauche aussi. On garde la plus petite largeur au cas où de la place se libère.
+        if let smallest = lengths.last { separatorItem.length = smallest }
+    }
+
+    private func sleep(_ seconds: TimeInterval) async throws {
+        try Task.checkCancellation()
+        if seconds > 0 { try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+    }
+
+    /// Séparateur à DROITE du chevron : l'élargir cacherait le chevron lui-même.
+    private var separatorIsLeftOfToggle: Bool {
         guard let toggleX = toggleItem.button?.window?.frame.minX,
               let separatorX = separatorItem.button?.window?.frame.minX
         else { return false }
         return separatorX < toggleX
     }
 
-    private func scheduleAutoCollapse() {
-        autoCollapseTimer?.invalidate()
-        guard let delay = autoCollapseDelay() else { return }
-        autoCollapseTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-            self?.collapse()
+    // MARK: - Masquage automatique
+
+    private func scheduleAutoHide() {
+        autoHideTimer?.invalidate()
+        guard !isCollapsed, settings.autoHideDelay > 0 else { return }
+        autoHideTimer = Timer.scheduledTimer(
+            withTimeInterval: TimeInterval(settings.autoHideDelay), repeats: false
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.autoHide() }
         }
     }
 
-    /// Délai avant que les icônes se recachent automatiquement après un expand.
-    /// Retourne `nil` pour désactiver le masquage automatique.
-    private func autoCollapseDelay() -> TimeInterval? {
-        // Désactivé pour l'instant : les icônes restent visibles jusqu'au prochain clic.
-        return nil
+    private func autoHide() {
+        // Séparateur mal placé : ne pas ouvrir d'alerte sans action de l'utilisateur.
+        guard separatorIsLeftOfToggle else { return }
+        // Souris dans la barre : l'utilisateur s'en sert, on attend encore un délai.
+        mouseIsInMenuBar ? scheduleAutoHide() : collapse()
+    }
+
+    private var mouseIsInMenuBar: Bool {
+        let mouse = NSEvent.mouseLocation
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) else { return false }
+        let barHeight = max(NSStatusBar.system.thickness, screen.safeAreaInsets.top)
+        return mouse.y >= screen.frame.maxY - barHeight
+    }
+
+    // MARK: - Observateurs
+
+    private func observeScreens() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        Publishers.MergeMany(
+            NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification),
+            workspace.publisher(for: NSWorkspace.didActivateApplicationNotification),
+            workspace.publisher(for: NSWorkspace.activeSpaceDidChangeNotification),
+            workspace.publisher(for: NSWorkspace.didWakeNotification)
+        )
+        .debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)
+        .sink { [weak self] _ in
+            // Chaque écran a ses propres limites : on ne recalcule que s'il a changé.
+            guard let self, self.isCollapsed, NSScreen.main?.frame != self.layoutScreenFrame else { return }
+            self.startCollapsedLayout()
+        }
+        .store(in: &subscriptions)
+    }
+
+    private func observeSettings() {
+        // @Published émet avant la modification : on passe au tour de boucle suivant.
+        settings.$autoHideDelay.dropFirst().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.scheduleAutoHide() }
+            .store(in: &subscriptions)
+        settings.$shortcutEnabled.receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                self.settings.shortcutUnavailable = !self.hotKey.setEnabled(enabled)
+            }
+            .store(in: &subscriptions)
     }
 
     // MARK: - Apparence
 
     private func updateAppearance() {
-        let symbol = isCollapsed ? "chevron.left" : "chevron.right"
+        let label = L(isCollapsed ? "toggle.show" : "toggle.hide")
         toggleItem.button?.image = NSImage(
-            systemSymbolName: symbol,
-            accessibilityDescription: isCollapsed ? "Afficher les icônes" : "Cacher les icônes"
+            systemSymbolName: isCollapsed ? "chevron.left" : "chevron.right", accessibilityDescription: label
         )
-        // Le séparateur n'est utile visuellement que lorsque tout est déplié.
-        // On change l'image plutôt que alphaValue : MenuBarAgent ne rafraîchit pas
+        toggleItem.button?.toolTip = label
+        // On change l'image plutôt que alphaValue : macOS 27 ne rafraîchit pas
         // toujours le rendu d'un item sur un simple changement d'opacité.
         separatorItem.button?.image = isCollapsed ? nil : NSImage(
-            systemSymbolName: "poweron", accessibilityDescription: "Séparateur"
+            systemSymbolName: "poweron", accessibilityDescription: L("separator")
         )
-        // Toujours visible : le chevron natif de MenuBarAgent n'appelle pas expand(),
-        // le cacher laissait l'utilisateur sans moyen de rouvrir.
-        toggleItem.isVisible = true
     }
 
-    // MARK: - Menu clic droit
+    // MARK: - Clics et menu
+
+    @objc private func toggleClicked() {
+        let event = NSApp.currentEvent
+        if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
+            showMenu()
+        } else {
+            toggle()
+        }
+    }
 
     private func showMenu() {
+        settings.refreshLoginStatus()
         let menu = NSMenu()
-
-        let login = NSMenuItem(title: "Lancer au démarrage", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        login.target = self
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-
+        menu.addItem(item(L(isCollapsed ? "toggle.show" : "toggle.hide"), #selector(toggleFromMenu)))
         menu.addItem(.separator())
+        let login = item(L("settings.login"), #selector(toggleLaunchAtLogin))
+        login.state = settings.launchAtLogin ? .on : .off
+        menu.addItem(login)
+        menu.addItem(item(L("menu.settings"), #selector(showSettings), key: ","))
         if let update = updateChecker.availableUpdate {
-            let item = NSMenuItem(title: "Mise à jour disponible : v\(update.version)", action: #selector(openUpdate), keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
+            menu.addItem(item(L("menu.updateAvailable", update.version), #selector(openUpdate)))
         } else {
-            let item = NSMenuItem(title: "Rechercher des mises à jour…", action: #selector(checkForUpdates), keyEquivalent: "")
-            item.target = self
-            menu.addItem(item)
+            menu.addItem(item(L("menu.checkUpdates"), #selector(checkForUpdates)))
         }
         menu.addItem(.separator())
-        let help = NSMenuItem(title: "⌘ + glisser une icône à gauche de « | » pour la cacher, à droite pour la garder", action: nil, keyEquivalent: "")
-        help.isEnabled = false
-        menu.addItem(help)
-        menu.addItem(.separator())
-
-        menu.addItem(NSMenuItem(title: "Quitter HiddenBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: L("menu.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
         // Affiche le menu sous le chevron, puis le détache pour que le clic gauche reste un toggle.
         toggleItem.menu = menu
@@ -176,42 +258,50 @@ final class StatusBarController {
         toggleItem.menu = nil
     }
 
-    @objc private func openUpdate() {
-        updateChecker.openReleasePage()
+    private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = self
+        return item
     }
+
+    @objc private func toggleFromMenu() { toggle() }
+
+    @objc func showSettings() { settingsWindow.show() }
+
+    @objc private func toggleLaunchAtLogin() { settings.setLaunchAtLogin(!settings.launchAtLogin) }
+
+    @objc private func openUpdate() { updateChecker.openReleasePage() }
 
     @objc private func checkForUpdates() {
-        updateChecker.check { [weak self] success in
-            guard let self else { return }
-            let alert = NSAlert()
-            if !success {
-                alert.messageText = "Impossible de vérifier les mises à jour"
-                alert.informativeText = "Vérifie ta connexion et réessaie."
-            } else if let update = self.updateChecker.availableUpdate {
-                alert.messageText = "HiddenBar \(update.version) est disponible"
-                alert.informativeText = "Version installée : \(self.updateChecker.currentVersion).\nMise à jour : brew upgrade --cask hiddenbar, ou télécharge le zip."
-                alert.addButton(withTitle: "Télécharger")
-                alert.addButton(withTitle: "Plus tard")
-            } else {
-                alert.messageText = "HiddenBar est à jour"
-                alert.informativeText = "Version \(self.updateChecker.currentVersion)."
+        Task {
+            guard await updateChecker.check() else {
+                showAlert(L("update.failed"), L("update.failed.detail"))
+                return
             }
-            NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn, self.updateChecker.availableUpdate != nil {
-                self.updateChecker.openReleasePage()
+            guard let update = updateChecker.availableUpdate else {
+                showAlert(L("update.none"), L("update.version", updateChecker.currentVersion))
+                return
             }
+            let response = showAlert(
+                L("update.available", update.version),
+                L("update.available.detail", updateChecker.currentVersion),
+                buttons: [L("update.download"), L("update.later")]
+            )
+            if response == .alertFirstButtonReturn { updateChecker.openReleasePage() }
         }
     }
 
-    @objc private func toggleLaunchAtLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
-        } catch {
-            NSLog("HiddenBar: launch at login error: \(error)")
-        }
+    private func explainWrongOrder() {
+        showAlert(L("order.title"), L("order.detail"))
+    }
+
+    @discardableResult
+    private func showAlert(_ title: String, _ detail: String, buttons: [String] = []) -> NSApplication.ModalResponse {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        buttons.forEach { alert.addButton(withTitle: $0) }
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal()
     }
 }

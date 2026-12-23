@@ -1,70 +1,67 @@
 import AppKit
+import HiddenBarCore
 
 /// Compare la version installée à la dernière release GitHub.
 /// Ne télécharge rien : indique seulement qu'une mise à jour existe
 /// et ouvre la page de la release (`brew upgrade` ou zip).
+@MainActor
 final class UpdateChecker {
-    struct Release {
-        let version: String
-        let url: URL
+    private enum Key {
+        static let lastCheck = "lastUpdateCheck"
+        static let version = "latestReleaseVersion"
+        static let page = "latestReleasePage"
     }
 
-    private let latestReleaseAPI = URL(string: "https://api.github.com/repos/NoahSmo/HiddenBar/releases/latest")!
-    private let lastCheckKey = "lastUpdateCheck"
-    private let checkInterval: TimeInterval = 24 * 3600
+    private static let latestReleaseAPI = URL(string: "https://api.github.com/repos/NoahSmo/HiddenBar/releases/latest")!
+    private static let checkInterval: TimeInterval = 24 * 3600
+
+    private let defaults = UserDefaults.standard
+    private var timer: Timer?
+
+    let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
 
     /// Dernière release plus récente que l'app installée, sinon `nil`.
-    private(set) var availableUpdate: Release?
-
-    var currentVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    /// Relue depuis les réglages : un relancement ne fait pas oublier la mise à jour.
+    var availableUpdate: Release? {
+        guard let version = defaults.string(forKey: Key.version),
+              let page = defaults.string(forKey: Key.page),
+              Release.isVersion(version, newerThan: currentVersion)
+        else { return nil }
+        return Release(version: version, page: page)
     }
 
-    /// Vérification au lancement, au plus une fois par jour.
-    func checkIfDue() {
-        let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date
-        guard last == nil || Date().timeIntervalSince(last!) > checkInterval else { return }
-        check(completion: nil)
+    /// Vérifie au plus une fois par jour, même si l'app tourne pendant des semaines.
+    func startAutomaticChecks() {
+        checkIfDue()
+        timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkIfDue() }
+        }
+        timer?.tolerance = 600
     }
 
-    /// Vérification immédiate. `completion` reçoit `false` en cas d'erreur réseau,
-    /// sinon `true` ; `availableUpdate` est alors à jour (`nil` si l'app est à jour).
-    func check(completion: ((Bool) -> Void)?) {
-        var request = URLRequest(url: latestReleaseAPI, timeoutInterval: 15)
+    private func checkIfDue() {
+        if let last = defaults.object(forKey: Key.lastCheck) as? Date,
+           Date().timeIntervalSince(last) < Self.checkInterval { return }
+        Task { await check() }
+    }
+
+    /// Vérification immédiate. Renvoie `false` en cas d'erreur.
+    @discardableResult
+    func check() async -> Bool {
+        var request = URLRequest(url: Self.latestReleaseAPI, timeoutInterval: 15)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-
-        URLSession.shared.dataTask(with: request) { [weak self] data, _, error in
-            guard let self else { return }
-            guard error == nil, let data, let release = self.parse(data) else {
-                DispatchQueue.main.async { completion?(false) }
-                return
-            }
-            DispatchQueue.main.async {
-                UserDefaults.standard.set(Date(), forKey: self.lastCheckKey)
-                self.availableUpdate = Self.isVersion(release.version, newerThan: self.currentVersion) ? release : nil
-                completion?(true)
-            }
-        }.resume()
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let release = Release(json: data)
+        else { return false }
+        defaults.set(Date(), forKey: Key.lastCheck)
+        defaults.set(release.version, forKey: Key.version)
+        defaults.set(release.url.absoluteString, forKey: Key.page)
+        return true
     }
 
     func openReleasePage() {
-        let url = availableUpdate?.url ?? URL(string: "https://github.com/NoahSmo/HiddenBar/releases/latest")!
-        NSWorkspace.shared.open(url)
-    }
-
-    private func parse(_ data: Data) -> Release? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let tag = json["tag_name"] as? String,
-              let page = json["html_url"] as? String,
-              let url = URL(string: page),
-              url.scheme == "https",
-              url.host == "github.com"
-        else { return nil }
-        return Release(version: tag.hasPrefix("v") ? String(tag.dropFirst()) : tag, url: url)
-    }
-
-    /// Comparaison numérique composant par composant : « 1.10.0 » > « 1.9.0 ».
-    static func isVersion(_ a: String, newerThan b: String) -> Bool {
-        a.compare(b, options: .numeric) == .orderedDescending
+        guard let update = availableUpdate else { return }
+        NSWorkspace.shared.open(update.url)
     }
 }
