@@ -25,3 +25,7 @@
 "update.later" = "Plus tard";
 "order.title" = "Le séparateur est du mauvais côté";
 "order.detail" = "⌘ + glisse le séparateur « | » à gauche du chevron, puis réessaie.";
+"settings.access.help" = "Autorise HiddenBar dans Accessibilité pour cacher les icônes. L’autorisation sert seulement à savoir lesquelles sont à gauche du séparateur.";
+"settings.access.allow" = "Autoriser…";
+"refused.title" = "macOS a refusé de cacher les icônes";
+"refused.detail" = "Clique sur le chevron pour réessayer.";

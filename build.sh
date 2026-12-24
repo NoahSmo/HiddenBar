@@ -51,7 +51,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$APP"
+# En local, un vrai certificat garde l'autorisation Accessibilité d'un build à l'autre.
+# Une release reste ad hoc : le certificat contient l'adresse e-mail du développeur.
+IDENTITY="-"
+if [[ "$1" != "--release" ]]; then
+    FOUND=$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ {print $2; exit}')
+    IDENTITY="${FOUND:--}"
+fi
+codesign --force --sign "$IDENTITY" "$APP" || codesign --force --sign - "$APP"
 
 if [[ "$1" == "--release" ]]; then
     ZIP="build/HiddenBar-$VERSION.zip"

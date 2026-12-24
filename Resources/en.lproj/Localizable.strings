@@ -25,3 +25,7 @@
 "update.later" = "Later";
 "order.title" = "The separator is on the wrong side";
 "order.detail" = "⌘-drag the “|” separator to the left of the chevron, then try again.";
+"settings.access.help" = "Allow HiddenBar in Accessibility to hide icons. It is only used to see which ones are left of the separator.";
+"settings.access.allow" = "Allow…";
+"refused.title" = "macOS refused to hide the icons";
+"refused.detail" = "Click the chevron to try again.";

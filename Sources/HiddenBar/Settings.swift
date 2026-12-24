@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import ServiceManagement
 
 /// Réglages de l'utilisateur, enregistrés dans UserDefaults.
@@ -22,6 +22,8 @@ final class Settings: ObservableObject {
     @Published var shortcutEnabled: Bool {
         didSet { defaults.set(shortcutEnabled, forKey: Key.shortcutEnabled) }
     }
+    /// Autorisation Accessibilité, nécessaire pour cacher sans le bouton « « » (macOS 27).
+    @Published var canReadIcons = MenuBarIcons.canRead
     /// Le raccourci est activé mais une autre app l'utilise déjà.
     @Published var shortcutUnavailable = false
     @Published private(set) var loginStatus = SMAppService.mainApp.status
