@@ -22,6 +22,15 @@ final class CoreTests: XCTestCase {
         }
     }
 
+    func testAllowListKeepsEverythingExceptHiddenApps() {
+        XCTAssertEqual(AllowList.bundleIDs(running: ["b", "a", "me", "a"], hidden: ["b", "me"], own: "me"), ["a", "me"])
+    }
+
+    func testOnlyAppsEntirelyLeftOfSeparatorAreHidden() {
+        let positions: [String: [CGFloat]] = ["left": [10, 90], "overflowed": [100], "right": [138], "both": [50, 150], "none": []]
+        XCTAssertEqual(AllowList.apps(leftOf: 100, iconPositions: positions), ["left", "overflowed"])
+    }
+
     func testVersionComparison() {
         XCTAssertTrue(Release.isVersion("1.10.0", newerThan: "1.9.0"))
         XCTAssertTrue(Release.isVersion("2.0", newerThan: "1.9.9"))

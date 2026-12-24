@@ -3,6 +3,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var settings: Settings
+    let needsAccess: Bool
 
     var body: some View {
         Form {
@@ -26,29 +27,39 @@ struct SettingsView: View {
                     Text(L("settings.shortcut.unavailable")).font(.caption).foregroundStyle(.red)
                 }
             }
+            if needsAccess, !settings.canReadIcons {
+                Section {
+                    Text(L("settings.access.help")).font(.callout).foregroundStyle(.secondary)
+                    Button(L("settings.access.allow")) { MenuBarIcons.requestAccess() }
+                }
+            }
             Section {
                 Text(L("help.drag")).font(.callout).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440)
-        .fixedSize()
+        .frame(width: 440, height: needsAccess && !settings.canReadIcons ? 420 : 300)
     }
 }
 
 @MainActor
 final class SettingsWindow {
     private let settings: Settings
+    private let needsAccess: Bool
     private var window: NSWindow?
 
-    init(settings: Settings) {
+    init(settings: Settings, needsAccess: Bool) {
         self.settings = settings
+        self.needsAccess = needsAccess
     }
 
     func show() {
         settings.refreshLoginStatus()
+        settings.canReadIcons = MenuBarIcons.canRead
         if window == nil {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(settings: settings)))
+            let window = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(
+                settings: settings, needsAccess: needsAccess
+            )))
             window.title = L("settings.title")
             window.styleMask = [.titled, .closable]
             window.isReleasedWhenClosed = false

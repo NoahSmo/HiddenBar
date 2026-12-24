@@ -16,12 +16,23 @@ Or download the zip from [Releases](https://github.com/NoahSmo/HiddenBar/release
 
 ## Usage
 
-- <kbd>⌘</kbd>-drag icons to the left of the `|` separator to hide them.
+- <kbd>⌘</kbd>-drag icons to the left of the `|` separator to hide them. Icons on its right stay visible.
 - Click the chevron to show / hide them.
+- On macOS 27, allow HiddenBar in *System Settings › Privacy & Security › Accessibility* when asked. Without it, HiddenBar can't hide icons.
 - Right-click the chevron for *Settings*, *Launch at login*, *Check for updates* and *Quit*.
 - Can't find the chevron? Open HiddenBar again: it shows all icons.
 
-In *Settings* you can hide the icons again automatically after a delay, choose whether they are hidden at launch, and turn on the <kbd>⌃⌥⌘H</kbd> shortcut. HiddenBar is available in English and French, and needs no special permission.
+In *Settings* you can hide the icons again automatically after a delay, choose whether they are hidden at launch, and turn on the <kbd>⌃⌥⌘H</kbd> shortcut. HiddenBar is available in English and French.
+
+### Good to know on macOS 27
+
+- Accessibility is only used to see which icons are left of the separator.
+- Icons are hidden per app: an app with several icons is hidden only if all of them are left of the separator.
+- Apple's own icons (Wi-Fi, battery, clock…) stay visible.
+- While icons are hidden, macOS ignores clicks on the clock and also hides Focus and Now Playing.
+- macOS also hides icons of apps that run from outside `/Applications`.
+- The macOS `«` button can still appear if the remaining icons don't fit.
+- This uses a private macOS feature, which Apple may change. If Apple removes it, HiddenBar widens the separator instead, which makes the `«` button appear.
 
 ### Automation
 

@@ -8,6 +8,11 @@ import HiddenBarCore
 ///
 /// Replié, le séparateur est élargi : tout ce qui est à sa gauche ne tient plus
 /// dans la barre et disparaît. Déplié, il revient à sa largeur normale.
+///
+/// Sur macOS 27, élargir le séparateur fait apparaître le bouton « « » de macOS. Avec
+/// l'autorisation Accessibilité, on lit plutôt quelles apps sont à sa gauche et
+/// `SystemHider` demande à macOS de les retirer. Sans autorisation, on ne cache rien :
+/// le séparateur ne s'élargit que si cette méthode n'existe pas.
 @MainActor
 final class StatusBarController: NSObject {
     private let toggleItem: NSStatusItem
@@ -15,7 +20,10 @@ final class StatusBarController: NSObject {
 
     private let settings = Settings()
     private let updateChecker = UpdateChecker()
-    private lazy var settingsWindow = SettingsWindow(settings: settings)
+    private let systemHider = SystemHider()
+    /// Apps à gauche du séparateur, cachées par macOS jusqu'au prochain dépliage.
+    private var hiddenApps: Set<String> = []
+    private lazy var settingsWindow = SettingsWindow(settings: settings, needsAccess: systemHider.isAvailable)
     private lazy var hotKey = HotKey { [weak self] in self?.toggle() }
 
     private var autoHideTimer: Timer?
@@ -61,16 +69,63 @@ final class StatusBarController: NSObject {
         isCollapsed ? expand() : collapse()
     }
 
+    private var usesSystemHider: Bool { systemHider.isAvailable }
+
+    private var needsAccess: Bool { usesSystemHider && !MenuBarIcons.canRead }
+
     func collapse() {
+        guard !needsAccess else { return MenuBarIcons.requestAccess() }
         guard separatorIsLeftOfToggle else { return explainWrongOrder() }
         autoHideTimer?.invalidate()
         isCollapsed = true
         updateAppearance()
-        startCollapsedLayout()
+        usesSystemHider ? startSystemHiding() : startCollapsedLayout()
+    }
+
+    private func startSystemHiding() {
+        layoutTask?.cancel()
+        layoutTask = Task { [weak self] in
+            // Annulée : un clic plus récent a pris le relais.
+            try? await self?.hideIconsLeftOfSeparator()
+        }
+    }
+
+    private func hideIconsLeftOfSeparator() async throws {
+        // Les icônes viennent peut-être de réapparaître : attendre leur vraie position.
+        try await sleep(Self.settleTime - Date().timeIntervalSince(expandedSince))
+        guard let separatorMaxX = separatorItem.button?.window?.frame.maxX else { return }
+        let found = await MenuBarIcons.apps(leftOf: separatorMaxX)
+        try Task.checkCancellation()
+        // Les apps déjà cachées n'ont plus de position fiable : on les garde.
+        hiddenApps.formUnion(found)
+        NSLog("HiddenBar: %ld app(s) left of the separator", hiddenApps.count)
+        hideWithSystem()
+    }
+
+    private func hideWithSystem() {
+        // Rien à gauche : inutile d'imposer les limites de macOS (horloge, etc.).
+        guard !hiddenApps.isEmpty else { return }
+        systemHider.hide(hiddenApps) { [weak self] accepted in
+            guard let self, !accepted else { return }
+            self.expand()
+            self.showAlert(L("refused.title"), L("refused.detail"))
+        }
+    }
+
+    /// L'autorisation Accessibilité vient de changer : on passe à la bonne méthode.
+    private func accessChanged() {
+        settings.canReadIcons = MenuBarIcons.canRead
+        guard usesSystemHider else { return }
+        // Accordée : on cache tout de suite. Retirée : on réaffiche tout.
+        expand()
+        if !needsAccess, separatorIsLeftOfToggle { collapse() }
     }
 
     func expand() {
         layoutTask?.cancel()
+        systemHider.showAll()
+        if !hiddenApps.isEmpty { expandedSince = Date() }
+        hiddenApps = []
         isCollapsed = false
         resetSeparator()
         updateAppearance()
@@ -81,7 +136,8 @@ final class StatusBarController: NSObject {
     /// de session) : on attend que les positions soient connues.
     private func collapseWhenReady(attemptsLeft: Int = 20) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self, !self.isCollapsed else { return }
+            // Pas de demande d'autorisation sans action de l'utilisateur.
+            guard let self, !self.isCollapsed, !self.needsAccess else { return }
             if self.separatorIsLeftOfToggle {
                 self.collapse()
             } else if attemptsLeft > 0 {
@@ -145,10 +201,11 @@ final class StatusBarController: NSObject {
 
     /// Séparateur à DROITE du chevron : l'élargir cacherait le chevron lui-même.
     private var separatorIsLeftOfToggle: Bool {
-        guard let toggleX = toggleItem.button?.window?.frame.minX,
-              let separatorX = separatorItem.button?.window?.frame.minX
+        guard let toggleX = toggleItem.button?.window?.frame.maxX,
+              let separatorX = separatorItem.button?.window?.frame.maxX
         else { return false }
-        return separatorX < toggleX
+        // Égal : barre pleine, macOS empile les items qui débordent au même endroit.
+        return separatorX <= toggleX
     }
 
     // MARK: - Masquage automatique
@@ -165,7 +222,7 @@ final class StatusBarController: NSObject {
 
     private func autoHide() {
         // Séparateur mal placé : ne pas ouvrir d'alerte sans action de l'utilisateur.
-        guard separatorIsLeftOfToggle else { return }
+        guard separatorIsLeftOfToggle, !needsAccess else { return }
         // Souris dans la barre : l'utilisateur s'en sert, on attend encore un délai.
         mouseIsInMenuBar ? scheduleAutoHide() : collapse()
     }
@@ -190,10 +247,31 @@ final class StatusBarController: NSObject {
         .debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)
         .sink { [weak self] _ in
             // Chaque écran a ses propres limites : on ne recalcule que s'il a changé.
-            guard let self, self.isCollapsed, NSScreen.main?.frame != self.layoutScreenFrame else { return }
+            guard let self, self.isCollapsed, !self.usesSystemHider, NSScreen.main?.frame != self.layoutScreenFrame else { return }
             self.startCollapsedLayout()
         }
         .store(in: &subscriptions)
+
+        // Une app lancée pendant que tout est caché doit être ajoutée aux apps autorisées.
+        workspace.publisher(for: NSWorkspace.didLaunchApplicationNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.isCollapsed, self.usesSystemHider else { return }
+                self.hideWithSystem()
+                // Son icône met un moment à arriver ; elle est peut-être à gauche.
+                self.expandedSince = Date().addingTimeInterval(1)
+                self.startSystemHiding()
+            }
+            .store(in: &subscriptions)
+
+        // macOS prévient juste avant que le changement d'autorisation soit effectif.
+        DistributedNotificationCenter.default().publisher(for: Notification.Name("com.apple.accessibility.api"))
+            .debounce(for: .seconds(1), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.settings.canReadIcons != MenuBarIcons.canRead else { return }
+                self.accessChanged()
+            }
+            .store(in: &subscriptions)
     }
 
     private func observeSettings() {
